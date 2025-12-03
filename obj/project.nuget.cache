@@ -1,0 +1,10 @@
+{
+  "version": 2,
+  "dgSpecHash": "U3JIH0AJY+g=",
+  "success": true,
+  "projectFilePath": "C:\\AHK\\TogglerRebuild\\TogglerRebuild.csproj",
+  "expectedPackageFiles": [
+    "C:\\Users\\emjay\\.nuget\\packages\\microsoft.windows.sdk.net.ref\\10.0.17763.57\\microsoft.windows.sdk.net.ref.10.0.17763.57.nupkg.sha512"
+  ],
+  "logs": []
+}

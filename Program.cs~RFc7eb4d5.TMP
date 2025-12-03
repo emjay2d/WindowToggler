@@ -1,0 +1,561 @@
+﻿using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.IO;
+using System.Linq;
+using System.Runtime.InteropServices;
+using System.Windows.Forms;
+using System.Text.Json;
+using System.Diagnostics;
+using System.Timers;
+using System.Threading;
+
+namespace TogglerRebuild
+{
+    internal partial class Program
+    {
+        private static NotifyIcon? _notifyIcon = null;
+
+        private const int HOTKEY_ID = 1;
+        private const uint MOD_NONE = 0x0000;
+        private const int WM_HOTKEY = 0x0312;
+        private const int HWND_MESSAGE = -3;
+
+        private const int SW_MINIMIZE = 6;
+        private const int SW_SHOWMINIMIZED = 2;
+        private const int SW_HIDE = 0;
+        private const int SW_SHOWNOACTIVATE = 4;
+        private const int HWND_TOP = 0;
+        private const int HWND_TOPMOST = -1;
+        private const int HWND_NOTOPMOST = -2;
+        private const int SWP_NOMOVE = 0x0002;
+        private const int SWP_NOSIZE = 0x0001;
+        private const int SWP_NOACTIVATE = 0x0010;
+        private const int SWP_SHOWWINDOW = 0x0040;
+
+        private static readonly List<IntPtr> _livingGroup = new();
+        private static bool _swapInProgress = false;
+        private static long _lastTriggerTicks = 0;
+        private static readonly HashSet<ushort> _pressedMods = new();
+
+        private static HotkeyWindow? _hotkeyWindow = null;
+        private static bool _hotkeyRegistered;
+
+        private static ToolStripMenuItem? _suppressItem;
+
+        private static bool _nextActionIsMinimize = false;
+        private static readonly List<IntPtr> _zOrderSnapshot = new();
+        private static bool _snapshotLocked = false;
+
+        private class AppSettings
+        {
+            public bool SuppressActivation { get; set; } = false;
+        }
+
+        private static AppSettings _settings = new AppSettings();
+
+        [STAThread]
+        static void Main(string[] _)
+        {
+            if (!OperatingSystem.IsWindows()) return;
+
+            Console.Title = "TrayAppConsole";
+
+            SetConsoleWindowVisibility(false);
+
+            _notifyIcon = new NotifyIcon
+            {
+                Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath),
+                Text = "Tray App",
+                Visible = true
+            };
+
+            var contextMenu = new ContextMenuStrip();
+
+            _suppressItem = new ToolStripMenuItem("Suppress Activation", null, OnSuppressToggle);
+            _suppressItem.CheckOnClick = true;
+            contextMenu.Items.Add(_suppressItem);
+            contextMenu.Items.Add(new ToolStripMenuItem("Exit", null, OnExitClick));
+            _notifyIcon.ContextMenuStrip = contextMenu;
+
+            if (File.Exists("settings.json"))
+            {
+                string json = File.ReadAllText("settings.json");
+                _settings = JsonSerializer.Deserialize<AppSettings>(json) ?? new AppSettings();
+            }
+
+            if (_suppressItem != null)
+            {
+                _suppressItem.Checked = _settings.SuppressActivation;
+            }
+
+            try
+            {
+                _hotkeyWindow = new HotkeyWindow();
+
+                _hotkeyRegistered = RegisterHotKey(_hotkeyWindow.Handle, HOTKEY_ID, MOD_NONE, Keys.F13);
+                if (!_hotkeyRegistered)
+                {
+                }
+
+                RawInputPrototype.SetupRawInput(_hotkeyWindow.Handle);
+
+                InitializeState();
+
+                Application.Run();
+            }
+            finally
+            {
+                Cleanup();
+            }
+        }
+
+        private static void Cleanup()
+        {
+            SaveSettings();
+
+            if (_hotkeyRegistered)
+            {
+                bool success = UnregisterHotKey(_hotkeyWindow?.Handle ?? IntPtr.Zero, HOTKEY_ID);
+                if (!success)
+                {
+                }
+                _hotkeyRegistered = false;
+            }
+
+            RawInputPrototype.RemoveRawInput();
+
+            if (_hotkeyWindow != null)
+            {
+                _hotkeyWindow.DestroyHandle();
+                _hotkeyWindow = null;
+            }
+
+            if (_notifyIcon != null)
+            {
+                _notifyIcon.Visible = false;
+                _notifyIcon.Dispose();
+                _notifyIcon = null;
+            }
+        }
+
+        private static void SaveSettings()
+        {
+            _settings.SuppressActivation = _suppressItem?.Checked ?? false;
+            string json = JsonSerializer.Serialize(_settings);
+            File.WriteAllText("settings.json", json);
+        }
+
+        private static void OnSuppressToggle(object? sender, EventArgs? e)
+        {
+            if (sender is ToolStripMenuItem item)
+            {
+                SaveSettings();
+            }
+        }
+
+        private static void InitializeState()
+        {
+            BuildLivingGroup(true);
+            _nextActionIsMinimize = !_livingGroup.Any(NeedsRestore);
+        }
+
+        private static void BuildLivingGroup(bool includeAll)
+        {
+            _livingGroup.Clear();
+
+            bool EnumProc(IntPtr hWnd, IntPtr lParam)
+            {
+                if (!IsWindow(hWnd) || GetParent(hWnd) != IntPtr.Zero) return true;
+
+                char[] buffer = new char[256];
+                int len = GetClassName(hWnd, buffer, 256);
+                if (len > 0 && new string(buffer, 0, len) == "Notepad")
+                {
+                    bool isVisible = IsWindowVisible(hWnd);
+                    bool isIconic = IsIconic(hWnd);
+
+                    if (includeAll || (isVisible && !isIconic))
+                    {
+                        _livingGroup.Add(hWnd);
+                    }
+                }
+                return true;
+            }
+
+            EnumWindows(EnumProc, IntPtr.Zero);
+
+        }
+
+        private static void PerformSwap(bool isManual = true)
+        {
+            if (_swapInProgress || DateTime.UtcNow.Ticks - _lastTriggerTicks < TimeSpan.FromMilliseconds(300).Ticks)
+            {
+                return;
+            }
+            _lastTriggerTicks = DateTime.UtcNow.Ticks;
+
+            _swapInProgress = true;
+
+            try
+            {
+                bool actionOccurred = false;
+                bool suppress = _suppressItem?.Checked ?? false;
+
+                if (_nextActionIsMinimize)
+                {
+                    BuildLivingGroup(false);
+                    if (_livingGroup.Count > 0)
+                    {
+                        _zOrderSnapshot.Clear();
+                        _zOrderSnapshot.AddRange(_livingGroup);
+                        _snapshotLocked = true;
+                        foreach (var hWnd in _livingGroup)
+                        {
+                            ShowWindow(hWnd, SW_MINIMIZE);
+                        }
+                        actionOccurred = true;
+                    }
+                }
+                else
+                {
+                    BuildLivingGroup(true);
+                    var toRestore = _livingGroup.Where(NeedsRestore).ToList();
+                    if (toRestore.Count == 0)
+                    {
+                        return;
+                    }
+                    List<IntPtr> groupWindows;
+                    if (_snapshotLocked && toRestore.Count == _zOrderSnapshot.Count)
+                    {
+                        groupWindows = _zOrderSnapshot.AsEnumerable().Reverse().ToList();
+                    }
+                    else
+                    {
+                        groupWindows = toRestore.AsEnumerable().Reverse().ToList();
+                    }
+                    foreach (var hWnd in groupWindows)
+                    {
+                        WINDOWPLACEMENT wp = new WINDOWPLACEMENT();
+                        wp.length = Marshal.SizeOf(wp);
+                        if (GetWindowPlacement(hWnd, ref wp))
+                        {
+                            if (wp.showCmd == SW_SHOWMINIMIZED || wp.showCmd == SW_HIDE)
+                            {
+                                wp.showCmd = SW_SHOWNOACTIVATE;
+                                SetWindowPlacement(hWnd, ref wp);
+                            }
+                        }
+
+                        uint flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+
+                        SetWindowPos(hWnd, new IntPtr(HWND_TOPMOST), 0, 0, 0, 0, flags);
+                        SetWindowPos(hWnd, new IntPtr(HWND_NOTOPMOST), 0, 0, 0, 0, flags);
+                    }
+                    if (!suppress && groupWindows.Count > 0)
+                    {
+                        SetForegroundWindow(groupWindows.Last());
+                    }
+                    actionOccurred = true;
+                    _snapshotLocked = false;
+                }
+
+                if (actionOccurred)
+                {
+                    _nextActionIsMinimize = !_nextActionIsMinimize;
+                }
+            }
+            finally
+            {
+                _swapInProgress = false;
+            }
+        }
+
+        private static void OnExitClick(object? sender, EventArgs? e)
+        {
+            Application.Exit();
+        }
+
+        private static bool NeedsRestore(IntPtr hWnd)
+        {
+            WINDOWPLACEMENT placement = new WINDOWPLACEMENT();
+            placement.length = Marshal.SizeOf(placement);
+            GetWindowPlacement(hWnd, ref placement);
+            return placement.showCmd == SW_SHOWMINIMIZED || placement.showCmd == SW_HIDE;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct WINDOWPLACEMENT
+        {
+            public int length;
+            public int flags;
+            public int showCmd;
+            public POINT ptMinPosition;
+            public POINT ptMaxPosition;
+            public RECT normalPosition;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct RECT
+        {
+            public int Left;
+            public int Top;
+            public int Right;
+            public int Bottom;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct POINT
+        {
+            public int X;
+            public int Y;
+        }
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern IntPtr GetForegroundWindow();
+
+        [DllImport("user32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool SetForegroundWindow(IntPtr hWnd);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool ShowWindowAsync(IntPtr hWnd, int nCmdShow);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+
+        [DllImport("kernel32.dll")]
+        private static extern uint GetLastError();
+
+        [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Auto)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
+
+        [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Auto)]
+        private static extern int GetClassName(IntPtr hWnd, char[] lpClassName, int nMaxCount);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool IsWindow(IntPtr hWnd);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern IntPtr GetParent(IntPtr hWnd);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool IsWindowVisible(IntPtr hWnd);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool IsIconic(IntPtr hWnd);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool RegisterHotKey(IntPtr hWnd, int id, uint fsModifiers, Keys vk);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool UnregisterHotKey(IntPtr hWnd, int id);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool GetWindowPlacement(IntPtr hWnd, ref WINDOWPLACEMENT lpwndpl);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool SetWindowPlacement(IntPtr hWnd, ref WINDOWPLACEMENT lpwndpl);
+
+        [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Auto)]
+        private static extern IntPtr FindWindow(string? lpClassName, string? lpWindowName);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+
+        private delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+
+        private static void SetConsoleWindowVisibility(bool visible)
+        {
+            IntPtr hWnd = FindWindow(null, Console.Title);
+            if (hWnd != IntPtr.Zero)
+            {
+                ShowWindow(hWnd, visible ? 1 : 0);
+            }
+        }
+
+        private class HotkeyWindow : NativeWindow
+        {
+            public HotkeyWindow()
+            {
+                CreateParams cp = new() { Parent = new IntPtr(HWND_MESSAGE) };
+                this.CreateHandle(cp);
+            }
+
+            protected override void WndProc(ref Message m)
+            {
+                if (m.Msg == WM_HOTKEY && m.WParam == (IntPtr)HOTKEY_ID)
+                {
+                    PerformSwap(false);
+                }
+                RawInputPrototype.HandleWndProc(ref m);
+                base.WndProc(ref m);
+            }
+        }
+
+        private static class RawInputPrototype
+        {
+            private const int WM_INPUT = 0x00FF;
+            private const uint RIDEV_INPUTSINK = 0x00000100;
+            private const uint RIDEV_REMOVE = 0x00000001;
+            private const uint RID_INPUT = 0x10000003;
+            private const int RIM_TYPEKEYBOARD = 1;
+            private const int RI_KEY_BREAK = 1;
+            private const int RI_KEY_E0 = 2;
+            private const int RI_KEY_E1 = 4;
+
+            [StructLayout(LayoutKind.Sequential)]
+            private struct RAWINPUTDEVICE
+            {
+                public ushort usUsagePage;
+                public ushort usUsage;
+                public uint dwFlags;
+                public IntPtr hwndTarget;
+            }
+
+            [StructLayout(LayoutKind.Sequential)]
+            private struct RAWINPUTHEADER
+            {
+                public uint dwType;
+                public uint dwSize;
+                public IntPtr hDevice;
+                public IntPtr wParam;
+            }
+
+            [StructLayout(LayoutKind.Sequential)]
+            private struct RAWKEYBOARD
+            {
+                public ushort MakeCode;
+                public ushort Flags;
+                public ushort Reserved;
+                public ushort VKey;
+                public uint Message;
+                public uint ExtraInformation;
+            }
+
+            [StructLayout(LayoutKind.Explicit)]
+            private struct RAWINPUT
+            {
+                [FieldOffset(0)] public RAWINPUTHEADER header;
+                [FieldOffset(24)] public RAWKEYBOARD keyboard;
+            }
+
+            [DllImport("user32.dll", SetLastError = true)]
+            [return: MarshalAs(UnmanagedType.Bool)]
+            private static extern bool RegisterRawInputDevices(RAWINPUTDEVICE pRawInputDevices, uint uiNumDevices, uint cbSize);
+
+            [DllImport("user32.dll", SetLastError = true)]
+            private static extern uint GetRawInputData(IntPtr hRawInput, uint uiCommand, IntPtr pData, ref uint pcbSize, uint cbSizeHeader);
+
+            public static void SetupRawInput(IntPtr hwnd)
+            {
+                RAWINPUTDEVICE rid = new RAWINPUTDEVICE
+                {
+                    usUsagePage = 0x01,
+                    usUsage = 0x06,
+                    dwFlags = RIDEV_INPUTSINK,
+                    hwndTarget = hwnd
+                };
+
+                bool success = RegisterRawInputDevices(rid, 1, (uint)Marshal.SizeOf(rid));
+                if (!success)
+                {
+                }
+            }
+
+            public static void RemoveRawInput()
+            {
+                RAWINPUTDEVICE rid = new RAWINPUTDEVICE
+                {
+                    usUsagePage = 0x01,
+                    usUsage = 0x06,
+                    dwFlags = RIDEV_REMOVE,
+                    hwndTarget = IntPtr.Zero
+                };
+
+                bool success = RegisterRawInputDevices(rid, 1, (uint)Marshal.SizeOf(rid));
+                if (!success)
+                {
+                }
+            }
+
+            public static void HandleWndProc(ref Message m)
+            {
+                Stopwatch sw = Stopwatch.StartNew();
+                try
+                {
+                    if (m.Msg == WM_INPUT)
+                    {
+                        uint size = 0;
+                        GetRawInputData(m.LParam, RID_INPUT, IntPtr.Zero, ref size, (uint)Marshal.SizeOf<RAWINPUTHEADER>());
+                        if (size > 0)
+                        {
+                            IntPtr buffer = Marshal.AllocHGlobal((int)size);
+                            try
+                            {
+                                if (GetRawInputData(m.LParam, RID_INPUT, buffer, ref size, (uint)Marshal.SizeOf<RAWINPUTHEADER>()) == size)
+                                {
+                                    RAWINPUT raw = Marshal.PtrToStructure<RAWINPUT>(buffer);
+                                    if (raw.header.dwType == RIM_TYPEKEYBOARD)
+                                    {
+                                        ushort vkey = raw.keyboard.VKey;
+                                        ushort flags = raw.keyboard.Flags;
+                                        uint message = raw.keyboard.Message;
+
+                                        bool down = (flags & RI_KEY_BREAK) == 0;
+
+                                        switch (vkey)
+                                        {
+                                            case (ushort)Keys.LShiftKey:
+                                            case (ushort)Keys.RShiftKey:
+                                            case (ushort)Keys.LControlKey:
+                                            case (ushort)Keys.RControlKey:
+                                            case (ushort)Keys.LMenu:
+                                            case (ushort)Keys.RMenu:
+                                            case (ushort)Keys.LWin:
+                                            case (ushort)Keys.RWin:
+                                                if (down)
+                                                {
+                                                    _pressedMods.Add(vkey);
+                                                }
+                                                else
+                                                {
+                                                    _pressedMods.Remove(vkey);
+                                                }
+                                                break;
+                                            case (ushort)Keys.F13:
+                                                if (down && _pressedMods.Count == 0)
+                                                {
+                                                    PerformSwap(false);
+                                                }
+                                                break;
+                                        }
+                                    }
+                                }
+                            }
+                            finally
+                            {
+                                Marshal.FreeHGlobal(buffer);
+                            }
+                        }
+                    }
+                }
+                finally
+                {
+                    sw.Stop();
+                }
+            }
+        }
+    }
+}
